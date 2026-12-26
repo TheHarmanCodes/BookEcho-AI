@@ -89,6 +89,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
   const startTimeRef = useRef<number | null>(null);
   const sessionIdRef = useRef<string | null>(null);
   const isStoppingRef = useRef(false);
+  const isBookDeletedRef = useRef(false);
 
   // Keep refs in sync with latest values for use in callbacks
   const maxDurationSeconds = limits?.maxDurationPerSession
@@ -129,6 +130,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
 
   const persistTranscriptMessage = useCallback(
     (message: Messages) => {
+      if (isBookDeletedRef.current) return;
       appendTranscriptMessage(bookIdRef.current, message).catch((error) => {
         console.error("Failed to persist transcript message:", error);
       });
@@ -213,7 +215,9 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
       },
 
       "call-end": () => {
-        flushPendingTranscript();
+        if (!isBookDeletedRef.current) {
+          flushPendingTranscript();
+        }
 
         // Don't reset isStoppingRef here - delayed events may still fire
         setStatus("idle");
@@ -227,12 +231,12 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
         }
 
         // End session tracking
-        if (sessionIdRef.current) {
+        if (sessionIdRef.current && !isBookDeletedRef.current) {
           endVoiceSession(sessionIdRef.current, durationRef.current).catch(
             (err) => console.error("Failed to end voice session:", err),
           );
-          sessionIdRef.current = null;
         }
+        sessionIdRef.current = null;
 
         startTimeRef.current = null;
       },
@@ -378,33 +382,41 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
       const finalDuration = startTimeRef.current
         ? Math.floor((Date.now() - startTimeRef.current) / TIMER_INTERVAL_MS)
         : 0;
-      // Persist any pending partial messages before cleanup
-      const pendingUser = currentUserMessageRef.current.trim();
-      const pendingAssistant = currentMessageRef.current.trim();
-      if (pendingUser) {
-        appendTranscriptMessage(bookIdRef.current, {
-          role: "user",
-          content: pendingUser,
-        }).catch((err) =>
-          console.error("Failed to persist user message on unmount:", err),
-        );
-      }
-      if (pendingAssistant) {
-        appendTranscriptMessage(bookIdRef.current, {
-          role: "assistant",
-          content: pendingAssistant,
-        }).catch((err) =>
-          console.error("Failed to persist assistant message on unmount:", err),
-        );
-      }
-      // End active session on unmount
-      if (sessionId) {
+
+      // Skip persisting transcript/session records if the book is being deleted
+      if (!isBookDeletedRef.current) {
+        const pendingUser = currentUserMessageRef.current.trim();
+        const pendingAssistant = currentMessageRef.current.trim();
+        if (pendingUser) {
+          appendTranscriptMessage(bookIdRef.current, {
+            role: "user",
+            content: pendingUser,
+          }).catch((err) =>
+            console.error("Failed to persist user message on unmount:", err),
+          );
+        }
+        if (pendingAssistant) {
+          appendTranscriptMessage(bookIdRef.current, {
+            role: "assistant",
+            content: pendingAssistant,
+          }).catch((err) =>
+            console.error(
+              "Failed to persist assistant message on unmount:",
+              err,
+            ),
+          );
+        }
+        if (sessionId) {
+          getVapi().stop();
+          endVoiceSession(sessionId, finalDuration).catch((err) =>
+            console.error("Failed to end voice session on unmount:", err),
+          );
+        }
+      } else if (sessionId) {
         getVapi().stop();
-        endVoiceSession(sessionId, finalDuration).catch((err) =>
-          console.error("Failed to end voice session on unmount:", err),
-        );
-        sessionIdRef.current = null;
       }
+      sessionIdRef.current = null;
+
       // Cleanup handlers
       Object.entries(handlers).forEach(([event, handler]) => {
         getVapi().off(event as keyof typeof handlers, handler as () => void);
@@ -530,6 +542,29 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
     setCurrentUserMessage("");
   }, []);
 
+  /**
+   * Stops any active voice call and prevents delayed listeners or unmount cleanup
+   * from recreating transcript or session records for a book that is being deleted.
+   */
+  const prepareForBookDeletion = useCallback(() => {
+    isBookDeletedRef.current = true;
+    isStoppingRef.current = true;
+    currentUserMessageRef.current = "";
+    currentMessageRef.current = "";
+    sessionIdRef.current = null;
+    startTimeRef.current = null;
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    try {
+      vapi?.stop();
+    } catch {
+      // Ignore if Vapi was never initialized
+    }
+    setStatus("idle");
+  }, [currentMessageRef, currentUserMessageRef]);
+
   const isActive =
     status === "starting" ||
     status === "listening" ||
@@ -550,6 +585,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
     maxDurationSeconds,
     clearError,
     clearTranscript,
+    prepareForBookDeletion,
   };
 }
 

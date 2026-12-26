@@ -79,6 +79,7 @@ export interface TextSegment {
 }
 
 export interface BookCardProps {
+  bookId: string;
   title: string;
   author: string;
   coverURL: string;
@@ -176,4 +177,29 @@ export interface TranscriptMutationResult {
   success: boolean;
   error?: string;
   persisted?: boolean;
+}
+
+export interface DeleteBookResult {
+  success: boolean;
+  data?: {
+    deletedBookId: string;
+    slug: string;
+    warning?: string;
+  };
+  error?: string;
+}
+
+export interface DeleteBookDialogProps {
+  bookId: string;
+  bookTitle: string;
+  /** Optional route to navigate to after a successful deletion (e.g. "/"). */
+  redirectTo?: string;
+  /** Optional hook executed right before the delete request (e.g. stop active voice calls). */
+  onBeforeDelete?: () => void;
+  /** Optional callback executed after the book is successfully deleted. */
+  onDeleted?: () => void;
+  /** Render variant for the trigger button ("icon" for book cards, "button" for detail headers). */
+  triggerVariant?: "icon" | "button";
+  /** Optional extra classes applied to the trigger button. */
+  triggerClassName?: string;
 }

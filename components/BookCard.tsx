@@ -2,11 +2,20 @@ import { BookCardProps } from "@/types";
 
 import Link from "next/link";
 import Image from "next/image";
+import DeleteBookDialog from "@/components/DeleteBookDialog";
 
-const BookCard = ({ title, author, slug, coverURL }: BookCardProps) => {
+const BookCard = ({ bookId, title, author, slug, coverURL }: BookCardProps) => {
   return (
-    <Link href={`/books/${slug}`}>
-      <article>
+    <article className="relative group flex flex-col h-full">
+      <div className="absolute top-2.5 right-2.5 z-10 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity">
+        <DeleteBookDialog
+          bookId={bookId}
+          bookTitle={title}
+          triggerVariant="icon"
+        />
+      </div>
+
+      <Link href={`/books/${slug}`} className="flex flex-col h-full">
         <figure className="book-card">
           <div className="book-card-cover-wrapper">
             <Image
@@ -22,8 +31,8 @@ const BookCard = ({ title, author, slug, coverURL }: BookCardProps) => {
             <p className="book-card-author">{author}</p>
           </figcaption>
         </figure>
-      </article>
-    </Link>
+      </Link>
+    </article>
   );
 };
 
