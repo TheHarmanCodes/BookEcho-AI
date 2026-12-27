@@ -33,6 +33,8 @@ const VapiControls = ({
     clearError,
     clearTranscript,
     prepareForBookDeletion,
+    cancelBookDeletion,
+    completeBookDeletion,
     limitError,
     isBillingError,
     maxDurationSeconds,
@@ -149,6 +151,8 @@ const VapiControls = ({
                 bookTitle={book.title}
                 redirectTo="/"
                 onBeforeDelete={prepareForBookDeletion}
+                onDeleteError={cancelBookDeletion}
+                onDeleted={completeBookDeletion}
                 triggerVariant="button"
                 triggerClassName="self-start shrink-0"
               />

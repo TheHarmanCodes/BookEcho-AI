@@ -24,13 +24,15 @@ import type { DeleteBookDialogProps } from "@/types";
 
 /**
  * Reusable confirmation dialog for permanently deleting a book along with its
- * MongoDB records (segments, voice sessions, chat transcript) and Vercel Blob files.
+ * MongoDB records (segments, chat transcript) and unreferenced Vercel Blob files.
+ * Billing voice session records are detached from the book so monthly usage limits stay accurate.
  */
 const DeleteBookDialog = ({
   bookId,
   bookTitle,
   redirectTo,
   onBeforeDelete,
+  onDeleteError,
   onDeleted,
   triggerVariant = "button",
   triggerClassName,
@@ -66,6 +68,7 @@ const DeleteBookDialog = ({
       const result = await deleteBook(bookId);
 
       if (!result.success) {
+        onDeleteError?.();
         toast.error(result.error || "Failed to delete book. Please try again.");
         return;
       }
@@ -85,6 +88,7 @@ const DeleteBookDialog = ({
       router.refresh();
     } catch (error) {
       console.error("Failed to delete book:", error);
+      onDeleteError?.();
       toast.error("Failed to delete book. Please try again.");
     } finally {
       setIsDeleting(false);
@@ -135,9 +139,9 @@ const DeleteBookDialog = ({
           <AlertDialogDescription className="text-[#3d485e] leading-relaxed">
             This will permanently delete{" "}
             <span className="font-semibold text-[#212a3b]">{bookTitle}</span>{" "}
-            along with its uploaded PDF, cover image, indexed search data, voice
-            conversations, and chat transcript history. This action cannot be
-            undone.
+            along with its uploaded PDF, cover image, indexed search data, and
+            chat transcript history. Monthly voice session usage counts are
+            preserved. This action cannot be undone.
           </AlertDialogDescription>
         </AlertDialogHeader>
 

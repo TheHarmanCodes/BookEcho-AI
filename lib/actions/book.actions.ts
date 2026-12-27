@@ -58,6 +58,51 @@ const extractBookBlobUrls = (book: {
 };
 
 /**
+ * Filters a list of Vercel Blob URLs down to those no longer referenced by any remaining Book record.
+ * Pass `excludeBookId` when checking assets for a book currently marked `isDeleting: true`.
+ * Returns `ok: false` if the database lookup fails so callers skip deletion rather than risking shared assets.
+ */
+const filterUnreferencedBlobUrls = async (
+  blobUrls: string[],
+  excludeBookId?: mongoose.Types.ObjectId,
+): Promise<{ ok: true; urls: string[] } | { ok: false; warning: string }> => {
+  if (blobUrls.length === 0) {
+    return { ok: true, urls: [] };
+  }
+
+  try {
+    const query: Record<string, unknown> = {
+      $or: [{ fileURL: { $in: blobUrls } }, { coverURL: { $in: blobUrls } }],
+    };
+    if (excludeBookId) {
+      query._id = { $ne: excludeBookId };
+    }
+
+    const referencedBooks = await Book.find(query)
+      .select("fileURL coverURL")
+      .lean();
+
+    const referencedUrls = new Set<string>();
+    for (const book of referencedBooks) {
+      if (book.fileURL) referencedUrls.add(book.fileURL);
+      if (book.coverURL) referencedUrls.add(book.coverURL);
+    }
+
+    return {
+      ok: true,
+      urls: blobUrls.filter((url) => !referencedUrls.has(url)),
+    };
+  } catch (err) {
+    console.error("Failed to verify Blob asset references:", err);
+    return {
+      ok: false,
+      warning:
+        "Book data was removed, but storage files were preserved because reference checks failed.",
+    };
+  }
+};
+
+/**
  * Deletes one or more assets from Vercel Blob storage on the server.
  * Never throws so callers can report partial cleanup warnings without losing state consistency.
  */
@@ -395,24 +440,16 @@ export const deleteUploadedBlobs = async (
     await connectToDatabase();
 
     // Ensure none of the requested URLs belong to a persisted book record
-    const referencedBooks = await Book.find({
-      $or: [{ fileURL: { $in: blobUrls } }, { coverURL: { $in: blobUrls } }],
-    })
-      .select("fileURL coverURL")
-      .lean();
-
-    const referencedUrls = new Set<string>();
-    for (const book of referencedBooks) {
-      if (book.fileURL) referencedUrls.add(book.fileURL);
-      if (book.coverURL) referencedUrls.add(book.coverURL);
+    const referenceCheck = await filterUnreferencedBlobUrls(blobUrls);
+    if (!referenceCheck.ok) {
+      return { success: false, error: referenceCheck.warning };
     }
 
-    const orphanedUrls = blobUrls.filter((url) => !referencedUrls.has(url));
-    if (orphanedUrls.length === 0) {
+    if (referenceCheck.urls.length === 0) {
       return { success: true };
     }
 
-    const result = await deleteBlobAssets(orphanedUrls);
+    const result = await deleteBlobAssets(referenceCheck.urls);
     if (!result.deleted) {
       return { success: false, error: result.warning };
     }
@@ -431,11 +468,68 @@ export const deleteUploadedBlobs = async (
 };
 
 /**
- * Permanently deletes a book and all of its associated resources for the authenticated user:
- * 1. Verifies ownership and atomically removes the Book document from MongoDB.
- * 2. Deletes related BookSegment, VoiceSession (conversations), and TranscriptHistory (chat) records.
- * 3. Removes the book's PDF and cover image assets from Vercel Blob storage.
- * 4. Revalidates affected library and book detail routes.
+ * Cleans up book-specific MongoDB records and detaches billing sessions for a deleted/deleting book.
+ * Scoped strictly to `{ bookId, clerkId }` so retries are safe even when no Book document remains.
+ */
+const cleanupBookRecords = async (
+  bookObjectId: mongoose.Types.ObjectId,
+  clerkId: string,
+) => {
+  const [segmentsResult, sessionsResult, transcriptResult] =
+    await Promise.allSettled([
+      BookSegment.deleteMany({ bookId: bookObjectId, clerkId }),
+      VoiceSession.updateMany(
+        { bookId: bookObjectId, clerkId },
+        { $unset: { bookId: "" } },
+      ),
+      TranscriptHistory.deleteMany({ bookId: bookObjectId, clerkId }),
+    ]);
+
+  const failedParts: string[] = [];
+  let affectedCount = 0;
+
+  if (segmentsResult.status === "rejected") {
+    console.error("Failed to delete book segments:", segmentsResult.reason);
+    failedParts.push("some book search segments");
+  } else {
+    affectedCount += segmentsResult.value.deletedCount ?? 0;
+  }
+
+  if (sessionsResult.status === "rejected") {
+    console.error(
+      "Failed to detach voice sessions from deleted book:",
+      sessionsResult.reason,
+    );
+    failedParts.push("some voice session references");
+  } else {
+    affectedCount += sessionsResult.value.modifiedCount ?? 0;
+  }
+
+  if (transcriptResult.status === "rejected") {
+    console.error(
+      "Failed to delete transcript history:",
+      transcriptResult.reason,
+    );
+    failedParts.push("the chat transcript");
+  } else {
+    affectedCount += transcriptResult.value.deletedCount ?? 0;
+  }
+
+  return { failedParts, affectedCount };
+};
+
+/**
+ * Permanently deletes a book and its book-specific resources for the authenticated user:
+ * 1. Atomically marks the Book as `isDeleting: true` so `appendTranscriptMessage` immediately stops
+ *    accepting new writes (and cleans up any concurrent in-flight upsert).
+ * 2. Deletes related BookSegment and TranscriptHistory (chat) records, and detaches VoiceSession
+ *    records while keeping `clerkId` and `billingPeriodStart` intact for monthly usage enforcement.
+ * 3. Removes unreferenced PDF and cover image assets from Vercel Blob storage (excluding this book
+ *    from the reference check and skipping deletion if the lookup fails).
+ * 4. Removes the Book document only after MongoDB child cleanup succeeds so failed attempts remain
+ *    safely retryable. If a retry finds no Book document at all (and no other user owns it), it still
+ *    runs user-scoped cleanup for any orphaned records.
+ * 5. Revalidates affected library and book detail routes.
  */
 export const deleteBook = async (
   bookId: string,
@@ -453,71 +547,86 @@ export const deleteBook = async (
     await connectToDatabase();
     const bookObjectId = new mongoose.Types.ObjectId(bookId);
 
-    // Atomically delete the Book document while enforcing ownership
-    const deletedBook = await Book.findOneAndDelete({
-      _id: bookObjectId,
-      clerkId: userId,
-    }).lean();
+    // Atomically mark the Book as deleting while enforcing ownership so concurrent
+    // transcript writes observe `isDeleting: true` before cleanup runs.
+    const claimedBook = await Book.findOneAndUpdate(
+      { _id: bookObjectId, clerkId: userId },
+      { $set: { isDeleting: true } },
+      { returnDocument: "before" },
+    ).lean();
 
-    if (!deletedBook) {
-      return { success: false, error: "Book not found" };
-    }
+    if (!claimedBook) {
+      // Do not touch another user's book if the ID exists under a different owner
+      const existsForAnotherUser = await Book.exists({ _id: bookObjectId });
+      if (existsForAnotherUser) {
+        return { success: false, error: "Book not found" };
+      }
 
-    const blobUrls = extractBookBlobUrls(deletedBook);
-
-    // Clean up all related MongoDB collections and Vercel Blob files concurrently
-    const [segmentsResult, sessionsResult, transcriptResult, blobResult] =
-      await Promise.allSettled([
-        BookSegment.deleteMany({ bookId: bookObjectId, clerkId: userId }),
-        VoiceSession.deleteMany({ bookId: bookObjectId, clerkId: userId }),
-        TranscriptHistory.deleteMany({ bookId: bookObjectId, clerkId: userId }),
-        deleteBlobAssets(blobUrls),
-      ]);
-
-    const warnings: string[] = [];
-
-    if (segmentsResult.status === "rejected") {
-      console.error("Failed to delete book segments:", segmentsResult.reason);
-      warnings.push("some book search segments");
-    }
-
-    if (sessionsResult.status === "rejected") {
-      console.error("Failed to delete voice sessions:", sessionsResult.reason);
-      warnings.push("some voice conversation records");
-    }
-
-    if (transcriptResult.status === "rejected") {
-      console.error(
-        "Failed to delete transcript history:",
-        transcriptResult.reason,
+      // Retry path: Book document is already gone; still run user-scoped cleanup
+      const { failedParts, affectedCount } = await cleanupBookRecords(
+        bookObjectId,
+        userId,
       );
-      warnings.push("the chat transcript");
+
+      if (failedParts.length > 0) {
+        return {
+          success: false,
+          error: `Could not finish cleaning up ${failedParts.join(", ")}. Please try again.`,
+        };
+      }
+
+      if (affectedCount === 0) {
+        return { success: false, error: "Book not found" };
+      }
+
+      revalidatePath("/");
+      return {
+        success: true,
+        data: {
+          deletedBookId: bookObjectId.toString(),
+          slug: "",
+        },
+      };
     }
 
-    let blobWarning: string | undefined;
-    if (blobResult.status === "rejected") {
-      console.error("Unexpected blob deletion error:", blobResult.reason);
-      blobWarning =
-        "Book data was removed, but the PDF/cover files could not be deleted from storage.";
-    } else if (!blobResult.value.deleted && blobResult.value.warning) {
-      blobWarning = blobResult.value.warning;
+    // Run MongoDB child cleanup while `isDeleting: true` blocks new transcript writes
+    const { failedParts } = await cleanupBookRecords(bookObjectId, userId);
+
+    if (failedParts.length > 0) {
+      return {
+        success: false,
+        error: `Could not remove ${failedParts.join(", ")}. Please try again.`,
+      };
     }
+
+    // Check remaining Book references (excluding this book) and remove unreferenced Blob assets
+    const blobUrls = extractBookBlobUrls(claimedBook);
+    const referenceCheck = await filterUnreferencedBlobUrls(
+      blobUrls,
+      bookObjectId,
+    );
+    const blobResult = referenceCheck.ok
+      ? await deleteBlobAssets(referenceCheck.urls)
+      : { deleted: false, warning: referenceCheck.warning };
+
+    // Remove the Book document once all MongoDB child records have been cleaned up
+    await Book.deleteOne({ _id: bookObjectId, clerkId: userId });
+
+    const blobWarning =
+      !blobResult.deleted && blobResult.warning
+        ? blobResult.warning
+        : undefined;
 
     // Revalidate the library page and the deleted book's route
     revalidatePath("/");
-    revalidatePath(`/books/${deletedBook.slug}`);
-
-    const partialWarning =
-      warnings.length > 0
-        ? `Book was deleted, though we could not fully remove ${warnings.join(", ")}.`
-        : blobWarning;
+    revalidatePath(`/books/${claimedBook.slug}`);
 
     return {
       success: true,
       data: {
         deletedBookId: bookObjectId.toString(),
-        slug: deletedBook.slug,
-        ...(partialWarning ? { warning: partialWarning } : {}),
+        slug: claimedBook.slug,
+        ...(blobWarning ? { warning: blobWarning } : {}),
       },
     };
   } catch (error) {

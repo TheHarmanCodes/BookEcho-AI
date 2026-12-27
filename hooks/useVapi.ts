@@ -90,6 +90,12 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
   const sessionIdRef = useRef<string | null>(null);
   const isStoppingRef = useRef(false);
   const isBookDeletedRef = useRef(false);
+  const pendingDeletionSnapshotRef = useRef<{
+    sessionId: string | null;
+    duration: number;
+    pendingUserMessage: string;
+    pendingAssistantMessage: string;
+  } | null>(null);
 
   // Keep refs in sync with latest values for use in callbacks
   const maxDurationSeconds = limits?.maxDurationPerSession
@@ -302,7 +308,9 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
 
       error: (error: any) => {
         console.error("Vapi error:", error);
-        flushPendingTranscript();
+        if (!isBookDeletedRef.current) {
+          flushPendingTranscript();
+        }
 
         // Don't reset isStoppingRef here - delayed events may still fire
         setStatus("idle");
@@ -316,13 +324,13 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
         }
 
         // End session tracking on error
-        if (sessionIdRef.current) {
+        if (sessionIdRef.current && !isBookDeletedRef.current) {
           endVoiceSession(sessionIdRef.current, durationRef.current).catch(
             (err) =>
               console.error("Failed to end voice session on error:", err),
           );
-          sessionIdRef.current = null;
         }
+        sessionIdRef.current = null;
 
         // Show user-friendly error message
         const rawMessage = extractVapiErrorMessage(error);
@@ -336,7 +344,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
           lower.includes("upgrade your plan")
         ) {
           setLimitError(
-            "AI Voice service credits exhausted: Your Vapi Wallet Balance is 0. Please purchase more credits or upgrade your plan in your Vapi dashboard to continue voice sessions."
+            "AI Voice service credits exhausted: Your Vapi Wallet Balance is 0. Please purchase more credits or upgrade your plan in your Vapi dashboard to continue voice sessions.",
           );
         } else if (
           lower.includes("notallowederror") ||
@@ -344,19 +352,13 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
           lower.includes("microphone")
         ) {
           setLimitError(
-            "Microphone permission was denied. Please allow microphone access in your browser to speak with your book."
+            "Microphone permission was denied. Please allow microphone access in your browser to speak with your book.",
           );
-        } else if (
-          lower.includes("timeout") ||
-          lower.includes("silence")
-        ) {
+        } else if (lower.includes("timeout") || lower.includes("silence")) {
           setLimitError(
             "Session ended due to inactivity. Click the mic to start again.",
           );
-        } else if (
-          lower.includes("network") ||
-          lower.includes("connection")
-        ) {
+        } else if (lower.includes("network") || lower.includes("connection")) {
           setLimitError(
             "Connection lost. Please check your internet and try again.",
           );
@@ -441,6 +443,9 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
       return;
     }
 
+    // Starting a fresh session means any prior deletion attempt was cancelled/aborted
+    isBookDeletedRef.current = false;
+    pendingDeletionSnapshotRef.current = null;
     setLimitError(null);
     setIsBillingError(false);
     setStatus("connecting");
@@ -448,7 +453,17 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
     try {
       // Check session limits and create session record
       const result = await startVoiceSession(userId, book._id);
-
+      if (isBookDeletedRef.current) {
+        if (result.success && result.sessionId) {
+          endVoiceSession(result.sessionId, 0).catch((endErr) =>
+            console.error(
+              "Failed to end voice session after deletion started:",
+              endErr,
+            ),
+          );
+        }
+        return;
+      }
       if (!result.success) {
         setLimitError(
           result.error || "Session limit reached. Please upgrade your plan.",
@@ -507,7 +522,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
         lower.includes("upgrade your plan")
       ) {
         setLimitError(
-          "AI Voice service credits exhausted: Your Vapi Wallet Balance is 0. Please add credits to your Vapi account to proceed with voice conversations."
+          "AI Voice service credits exhausted: Your Vapi Wallet Balance is 0. Please add credits to your Vapi account to proceed with voice conversations.",
         );
       } else if (
         lower.includes("notallowederror") ||
@@ -515,7 +530,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
         lower.includes("microphone")
       ) {
         setLimitError(
-          "Microphone permission was denied. Please allow microphone access in your browser to speak with your book."
+          "Microphone permission was denied. Please allow microphone access in your browser to speak with your book.",
         );
       } else if (rawMessage) {
         setLimitError(rawMessage);
@@ -543,10 +558,22 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
   }, []);
 
   /**
-   * Stops any active voice call and prevents delayed listeners or unmount cleanup
-   * from recreating transcript or session records for a book that is being deleted.
+   * Stops any active voice call and temporarily pauses transcript/session persistence
+   * while `deleteBook` is in flight. Captures a snapshot so a failed deletion can be
+   * cleanly rolled back via `cancelBookDeletion`.
    */
   const prepareForBookDeletion = useCallback(() => {
+    const elapsedDuration = startTimeRef.current
+      ? Math.floor((Date.now() - startTimeRef.current) / TIMER_INTERVAL_MS)
+      : durationRef.current;
+
+    pendingDeletionSnapshotRef.current = {
+      sessionId: sessionIdRef.current,
+      duration: elapsedDuration,
+      pendingUserMessage: currentUserMessageRef.current.trim(),
+      pendingAssistantMessage: currentMessageRef.current.trim(),
+    };
+
     isBookDeletedRef.current = true;
     isStoppingRef.current = true;
     currentUserMessageRef.current = "";
@@ -563,7 +590,58 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
       // Ignore if Vapi was never initialized
     }
     setStatus("idle");
-  }, [currentMessageRef, currentUserMessageRef]);
+  }, [currentMessageRef, currentUserMessageRef, durationRef]);
+
+  /**
+   * Reverts `prepareForBookDeletion` when `deleteBook` fails:
+   * re-enables persistence, flushes any captured partial transcript messages,
+   * and finalizes the stopped voice session so it isn't left dangling.
+   */
+  const cancelBookDeletion = useCallback(() => {
+    isBookDeletedRef.current = false;
+    const snapshot = pendingDeletionSnapshotRef.current;
+    pendingDeletionSnapshotRef.current = null;
+
+    if (!snapshot) return;
+
+    if (snapshot.pendingUserMessage) {
+      const userMessage: Messages = {
+        role: "user",
+        content: snapshot.pendingUserMessage,
+      };
+      if (appendMessageIfNew(userMessage)) {
+        persistTranscriptMessage(userMessage);
+      }
+    }
+
+    if (snapshot.pendingAssistantMessage) {
+      const assistantMessage: Messages = {
+        role: "assistant",
+        content: snapshot.pendingAssistantMessage,
+      };
+      if (appendMessageIfNew(assistantMessage)) {
+        persistTranscriptMessage(assistantMessage);
+      }
+    }
+
+    if (snapshot.sessionId) {
+      endVoiceSession(snapshot.sessionId, snapshot.duration).catch((err) =>
+        console.error(
+          "Failed to end voice session after failed book deletion:",
+          err,
+        ),
+      );
+    }
+  }, [appendMessageIfNew, persistTranscriptMessage]);
+
+  /**
+   * Commits book deletion state once the server confirms removal, discarding
+   * the rollback snapshot and keeping unmount persistence suppressed.
+   */
+  const completeBookDeletion = useCallback(() => {
+    pendingDeletionSnapshotRef.current = null;
+    isBookDeletedRef.current = true;
+  }, []);
 
   const isActive =
     status === "starting" ||
@@ -586,6 +664,8 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
     clearError,
     clearTranscript,
     prepareForBookDeletion,
+    cancelBookDeletion,
+    completeBookDeletion,
   };
 }
 
