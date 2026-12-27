@@ -7,6 +7,7 @@ import Image from "next/image";
 import Transcript from "@/components/Transcript";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import DeleteBookDialog from "@/components/DeleteBookDialog";
 import { clearTranscriptHistory } from "@/lib/actions/transcript.actions";
 
 import { useRouter } from "next/navigation";
@@ -31,6 +32,9 @@ const VapiControls = ({
     stop,
     clearError,
     clearTranscript,
+    prepareForBookDeletion,
+    cancelBookDeletion,
+    completeBookDeletion,
     limitError,
     isBillingError,
     maxDurationSeconds,
@@ -134,11 +138,24 @@ const VapiControls = ({
           </div>
 
           <div className="flex flex-col gap-4 flex-1">
-            <div>
-              <h1 className="text-2xl sm:text-3xl font-bold font-serif text-[#212a3b] mb-1">
-                {book.title}
-              </h1>
-              <p className="text-[#3d485e] font-medium">by {book.author}</p>
+            <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+              <div>
+                <h1 className="text-2xl sm:text-3xl font-bold font-serif text-[#212a3b] mb-1">
+                  {book.title}
+                </h1>
+                <p className="text-[#3d485e] font-medium">by {book.author}</p>
+              </div>
+
+              <DeleteBookDialog
+                bookId={book._id}
+                bookTitle={book.title}
+                redirectTo="/"
+                onBeforeDelete={prepareForBookDeletion}
+                onDeleteError={cancelBookDeletion}
+                onDeleted={completeBookDeletion}
+                triggerVariant="button"
+                triggerClassName="self-start shrink-0"
+              />
             </div>
 
             <div className="flex flex-wrap gap-3">

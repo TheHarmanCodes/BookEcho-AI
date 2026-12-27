@@ -20,6 +20,7 @@ export interface IBook extends Document {
   coverBlobKey?: string;
   fileSize: number;
   totalSegments: number;
+  isDeleting?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -38,7 +39,7 @@ export interface IBookSegment extends Document {
 export interface IVoiceSession extends Document {
   _id: string;
   clerkId: string;
-  bookId: Types.ObjectId;
+  bookId?: Types.ObjectId;
   startedAt: Date;
   endedAt?: Date;
   durationSeconds: number;
@@ -79,6 +80,7 @@ export interface TextSegment {
 }
 
 export interface BookCardProps {
+  bookId: string;
   title: string;
   author: string;
   coverURL: string;
@@ -176,4 +178,31 @@ export interface TranscriptMutationResult {
   success: boolean;
   error?: string;
   persisted?: boolean;
+}
+
+export interface DeleteBookResult {
+  success: boolean;
+  data?: {
+    deletedBookId: string;
+    slug: string;
+    warning?: string;
+  };
+  error?: string;
+}
+
+export interface DeleteBookDialogProps {
+  bookId: string;
+  bookTitle: string;
+  /** Optional route to navigate to after a successful deletion (e.g. "/"). */
+  redirectTo?: string;
+  /** Optional hook executed right before the delete request (e.g. stop active voice calls). */
+  onBeforeDelete?: () => void;
+  /** Optional hook executed when the delete request fails so callers can restore state. */
+  onDeleteError?: () => void;
+  /** Optional callback executed after the book is successfully deleted. */
+  onDeleted?: () => void;
+  /** Render variant for the trigger button ("icon" for book cards, "button" for detail headers). */
+  triggerVariant?: "icon" | "button";
+  /** Optional extra classes applied to the trigger button. */
+  triggerClassName?: string;
 }

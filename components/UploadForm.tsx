@@ -26,12 +26,12 @@ import { useAuth } from "@clerk/nextjs";
 import {
   checkBookExists,
   createBook,
+  deleteUploadedBlobs,
   saveBookSegments,
 } from "@/lib/actions/book.actions";
 import { useRouter } from "next/navigation";
 import { parsePDFFile } from "@/lib/utils";
 import { upload } from "@vercel/blob/client";
-import { del } from "@vercel/blob";
 import { SparklesText } from "./ui/sparkels-text";
 
 const UploadForm = () => {
@@ -92,6 +92,7 @@ const UploadForm = () => {
       });
 
       let coverUrl: string;
+      let coverBlobKey: string;
       if (data.coverImage) {
         const coverFile = data.coverImage;
         const uploadedCoverBlob = await upload(
@@ -104,6 +105,7 @@ const UploadForm = () => {
           },
         );
         coverUrl = uploadedCoverBlob.url;
+        coverBlobKey = uploadedCoverBlob.pathname;
       } else {
         const response = await fetch(parsePDF.cover);
         //getting cover image blob
@@ -115,6 +117,7 @@ const UploadForm = () => {
           contentType: "image/png",
         });
         coverUrl = uploadedCoverBlob.url;
+        coverBlobKey = uploadedCoverBlob.pathname;
       }
 
       const book = await createBook({
@@ -125,12 +128,15 @@ const UploadForm = () => {
         fileURL: uploadPdfBlob.url,
         fileBlobKey: uploadPdfBlob.pathname,
         coverURL: coverUrl,
+        coverBlobKey,
         fileSize: pdfFile.size,
       });
 
       if (!book.success) {
-        // Clean up orphaned blobs
-        await del([uploadPdfBlob.url, coverUrl]).catch(console.error);
+        // Clean up orphaned blobs via authenticated server action
+        await deleteUploadedBlobs([uploadPdfBlob.url, coverUrl]).catch(
+          console.error,
+        );
         toast.error((book.error as string) || "Failed to create book");
         if (book.isBillingError) {
           router.push("/subscriptions");
@@ -139,6 +145,9 @@ const UploadForm = () => {
       }
 
       if (book.alreadyExists) {
+        await deleteUploadedBlobs([uploadPdfBlob.url, coverUrl]).catch(
+          console.error,
+        );
         toast.info("Book with same title already exists.");
         form.reset();
         //router.push(`/books/${existsCheck.book.slug}`);
@@ -153,6 +162,10 @@ const UploadForm = () => {
       );
 
       if (!segment?.success) {
+        // saveBookSegments rolls back the MongoDB book on failure; also remove uploaded blobs
+        await deleteUploadedBlobs([uploadPdfBlob.url, coverUrl]).catch(
+          console.error,
+        );
         toast.error("Failed to save book segments");
         return;
       }
