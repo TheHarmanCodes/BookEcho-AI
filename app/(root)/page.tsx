@@ -38,7 +38,6 @@ const Page = async ({
         {books.map((book) => (
           <BookCard
             key={book._id}
-            bookId={book._id}
             title={book.title}
             author={book.author}
             coverURL={book.coverURL}

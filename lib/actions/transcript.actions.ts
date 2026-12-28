@@ -4,7 +4,6 @@ import { auth } from "@clerk/nextjs/server";
 import mongoose from "mongoose";
 
 import { connectToDatabase } from "@/database/mongoose";
-import Book from "@/database/models/book.model";
 import TranscriptHistory from "@/database/models/transcript-history.model";
 import { Messages, TranscriptHistoryResult, TranscriptMutationResult } from "@/types";
 import { getUserPlan } from "@/lib/subscription.server";
@@ -16,23 +15,6 @@ const getValidatedBookObjectId = (bookId: string) => {
   }
 
   return new mongoose.Types.ObjectId(bookId);
-};
-
-/**
- * Verifies that the book still exists for the given user and is not currently being deleted.
- * Coordinates with `deleteBook` (which sets `isDeleting: true` before clearing transcripts).
- */
-const isBookAvailableForTranscriptWrite = async (
-  bookObjectId: mongoose.Types.ObjectId,
-  clerkId: string,
-): Promise<boolean> => {
-  const existingBook = await Book.exists({
-    _id: bookObjectId,
-    clerkId,
-    isDeleting: { $ne: true },
-  });
-
-  return Boolean(existingBook);
 };
 
 export const getTranscriptHistory = async (
@@ -105,15 +87,6 @@ export const appendTranscriptMessage = async (
 
     await connectToDatabase();
 
-    // Refuse to write transcripts for deleted books or books currently marked for deletion
-    const canWrite = await isBookAvailableForTranscriptWrite(
-      bookObjectId,
-      userId,
-    );
-    if (!canWrite) {
-      return { success: false, error: "Book not found", persisted: false };
-    }
-
     const existingHistory = await TranscriptHistory.findOne({
       clerkId: userId,
       bookId: bookObjectId,
@@ -148,19 +121,6 @@ export const appendTranscriptMessage = async (
         setDefaultsOnInsert: true,
       },
     );
-
-    // Re-check after upsert to close the race where deleteBook started or finished mid-write
-    const stillAvailable = await isBookAvailableForTranscriptWrite(
-      bookObjectId,
-      userId,
-    );
-    if (!stillAvailable) {
-      await TranscriptHistory.deleteMany({
-        clerkId: userId,
-        bookId: bookObjectId,
-      });
-      return { success: false, error: "Book not found", persisted: false };
-    }
 
     return { success: true, persisted: true };
   } catch (error) {
