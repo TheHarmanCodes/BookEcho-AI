@@ -11,7 +11,7 @@
     <img src="https://img.shields.io/badge/MongoDB-Database-47A248?style=for-the-badge&logo=mongodb&logoColor=white" alt="MongoDB" />
     <img src="https://img.shields.io/badge/Vapi-Voice_AI-5B06E5?style=for-the-badge&logo=soundcharts&logoColor=white" alt="Vapi AI" />
     <img src="https://img.shields.io/badge/Tailwind_CSS-4-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=blue" alt="Tailwind CSS 4" />
-    <img src="https://img.shields.io/badge/TypeScript-5-3178C6?style=for-the-badge&logo=typescript&logoColor=blue" alt="TypeScript 5" />
+    <img src="https://img.shields.io/badge/TypeScript-6-3178C6?style=for-the-badge&logo=typescript&logoColor=blue" alt="TypeScript 6" />
     <br />
     <img src="https://img.shields.io/badge/Vercel_Blob-Storage-000000?style=for-the-badge&logo=vercel&logoColor=white" alt="Vercel Blob" />
     <img src="https://img.shields.io/badge/React_Hook_Form-Forms-EC5990?style=for-the-badge&logo=reacthookform&logoColor=white" alt="React Hook Form" />
@@ -48,15 +48,15 @@ All user sessions, uploaded books, transcripts, and voice duration limits are se
 ## 🛠 Tech Stack
 
 - **[Next.js 16](https://nextjs.org/)** & **[React 19](https://react.dev/)**: Next-generation App Router architecture featuring Server Components, Server Actions, and Turbopack.
-- **[TypeScript 5](https://www.typescriptlang.org/)**: End-to-end type safety across database schemas, actions, hooks, and UI components.
+- **[TypeScript 6](https://www.typescriptlang.org/)** provides type checking for database schemas, actions, hooks, and UI components.
 - **[Clerk](https://clerk.com/)**: Resource-based server authentication, session management, and user profiles.
 - **[MongoDB](https://www.mongodb.com/)** & **[Mongoose](https://mongoosejs.com/)**: Scalable document storage for users, books, chapter segments, transcripts, and voice sessions.
 - **[Vapi AI](https://vapi.ai/)** & **[ElevenLabs](https://elevenlabs.io/)**: Real-time voice intelligence, custom voice personas, and streaming audio synthesis.
 - **[Vercel Blob](https://vercel.com/docs/storage/vercel-blob)**: Cloud storage for book cover art and uploaded PDF documents.
-- **[PDF.js](https://mozilla.github.io/pdf.js/) (`pdfjs-dist`)**: Client and server-side PDF parsing and content extraction.
+- **[PDF.js 6](https://mozilla.github.io/pdf.js/)** extracts text and generates covers in the browser.
 - **[Tailwind CSS 4](https://tailwindcss.com/)** & **[shadcn/ui](https://ui.shadcn.com/)**: Modern typography, Radix UI primitives, and a liquid glassmorphic transparency design.
 - **[React Hook Form](https://react-hook-form.com/)** & **[Zod](https://zod.dev/)**: Robust form state management and schema validation.
-- **[Framer Motion](https://motion.dev/)**, **[Lucide React](https://lucide.dev/)**, & **[Sonner](https://sonner.emilkowal.ski/)**: Fluid micro-animations, icons, and toast feedback.
+- **[Motion for React](https://motion.dev/)**, **[Lucide React](https://lucide.dev/)**, and **[Sonner](https://sonner.emilkowal.ski/)** provide animations, icons, and notifications.
 
 ## 🧩 Features
 
@@ -73,8 +73,8 @@ All user sessions, uploaded books, transcripts, and voice duration limits are se
 
 ### Requirements
 
-- **Node.js** 20.x or higher
-- **npm** or **pnpm**
+- **Node.js** 24.x for development and deployment
+- **npm** with the committed `package-lock.json`
 - **MongoDB** database instance (e.g. MongoDB Atlas)
 - **Clerk** application credentials
 - **Vapi AI** API key and Assistant ID
@@ -90,7 +90,7 @@ All user sessions, uploaded books, transcripts, and voice duration limits are se
 
 2. **Install dependencies:**
    ```bash
-   npm install
+   npm ci
    ```
 
 3. **Configure Environment Variables:**

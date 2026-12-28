@@ -26,12 +26,12 @@ import { useAuth } from "@clerk/nextjs";
 import {
   checkBookExists,
   createBook,
+  discardBookUploads,
   saveBookSegments,
 } from "@/lib/actions/book.actions";
 import { useRouter } from "next/navigation";
 import { parsePDFFile } from "@/lib/utils";
 import { upload } from "@vercel/blob/client";
-import { del } from "@vercel/blob";
 import { SparklesText } from "./ui/sparkels-text";
 
 const UploadForm = () => {
@@ -57,80 +57,67 @@ const UploadForm = () => {
 
     setIsSubmitting(true);
 
-    // Posting -> Track How many books are uploaded before allowing them to add a new one
+    const pendingUploads: string[] = [];
 
     try {
-      // Handle if we/user try to upload the book which already exists
       const existsCheck = await checkBookExists(data.title);
       if (existsCheck?.exists && existsCheck.book) {
         toast.info("Book with same title already exists.");
         form.reset();
         router.push("/");
-        //router.push(`/books/${existsCheck.book.slug}`);
         return;
       }
 
-      // Now UPLOADING THE BOOK
-      const fileTitle = data.title.replace(/\s+/g, "-").toLowerCase();
+      if (!existsCheck.uploadPrefix) {
+        toast.error("Unable to verify your library. Please try again.");
+        return;
+      }
+
+      const { uploadPrefix } = existsCheck;
       const pdfFile = data.pdfFile;
 
-      const parsePDF = await parsePDFFile(pdfFile);
+      const { content, cover: image } = await parsePDFFile(
+        pdfFile,
+        data.coverImage,
+      );
 
-      if (!parsePDF.content.length) {
+      if (!content.length) {
         toast.error(
           "Failed to parse PDF. Please try again with a different file.",
         );
-        setIsSubmitting(false);
         return;
       }
 
-      // setting the vercel BLOB
-      const uploadPdfBlob = await upload(fileTitle, pdfFile, {
+      const uploadOptions = {
         access: "public",
         handleUploadUrl: "/api/upload",
+      } as const;
+      const pdf = await upload(`${uploadPrefix}book.pdf`, pdfFile, {
+        ...uploadOptions,
         contentType: "application/pdf",
       });
+      pendingUploads.push(pdf.pathname);
 
-      let coverUrl: string;
-      if (data.coverImage) {
-        const coverFile = data.coverImage;
-        const uploadedCoverBlob = await upload(
-          `${fileTitle}_cover.png`,
-          coverFile,
-          {
-            access: "public",
-            handleUploadUrl: "/api/upload",
-            contentType: coverFile.type,
-          },
-        );
-        coverUrl = uploadedCoverBlob.url;
-      } else {
-        const response = await fetch(parsePDF.cover);
-        //getting cover image blob
-        const blob = await response.blob();
-
-        const uploadedCoverBlob = await upload(`${fileTitle}_cover.png`, blob, {
-          access: "public",
-          handleUploadUrl: "/api/upload",
-          contentType: "image/png",
-        });
-        coverUrl = uploadedCoverBlob.url;
-      }
+      const extension = image.type.split("/")[1].replace("jpeg", "jpg");
+      const cover = await upload(`${uploadPrefix}cover.${extension}`, image, {
+        ...uploadOptions,
+        contentType: image.type,
+      });
+      pendingUploads.push(cover.pathname);
 
       const book = await createBook({
         clerkId: userId,
         title: data.title,
         author: data.author,
         persona: data.persona,
-        fileURL: uploadPdfBlob.url,
-        fileBlobKey: uploadPdfBlob.pathname,
-        coverURL: coverUrl,
+        fileURL: pdf.url,
+        fileBlobKey: pdf.pathname,
+        coverURL: cover.url,
+        coverBlobKey: cover.pathname,
         fileSize: pdfFile.size,
       });
 
       if (!book.success) {
-        // Clean up orphaned blobs
-        await del([uploadPdfBlob.url, coverUrl]).catch(console.error);
         toast.error((book.error as string) || "Failed to create book");
         if (book.isBillingError) {
           router.push("/subscriptions");
@@ -141,27 +128,26 @@ const UploadForm = () => {
       if (book.alreadyExists) {
         toast.info("Book with same title already exists.");
         form.reset();
-        //router.push(`/books/${existsCheck.book.slug}`);
         router.push(`/books/${book.data.slug}`);
         return;
       }
 
-      const segment = await saveBookSegments(
-        book.data._id,
-        userId,
-        parsePDF.content,
-      );
+      const segment = await saveBookSegments(book.data._id, userId, content);
 
       if (!segment?.success) {
         toast.error("Failed to save book segments");
         return;
       }
+      pendingUploads.length = 0;
       form.reset();
       router.push("/");
     } catch (err) {
       console.error(err);
       toast.error("Failed to upload book. Please try again later.");
     } finally {
+      if (pendingUploads.length) {
+        await discardBookUploads(pendingUploads).catch(console.error);
+      }
       setIsSubmitting(false);
     }
   };

@@ -5,9 +5,9 @@ import { X } from "lucide-react";
 import {
   AnimatePresence,
   motion,
-  Variants,
-  TargetAndTransition,
-} from "framer-motion";
+  type Variants,
+  type TargetAndTransition,
+} from "motion/react";
 import { cn } from "@/lib/utils";
 
 interface UpgradeBannerProps {

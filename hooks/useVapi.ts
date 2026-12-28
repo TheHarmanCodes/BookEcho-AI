@@ -1,7 +1,5 @@
 "use client";
 
-// Create hooks/useVapi.ts: the core hook. Initializes Vapi SDK, manages call lifecycle (idle, connecting, starting, listening, thinking, speaking), tracks messages array + currentMessage streaming, handles duration timer with maxDuration enforcement, session tracking via server actions
-
 import { useState, useEffect, useRef, useCallback } from "react";
 import Vapi from "@vapi-ai/web";
 import { useAuth } from "@clerk/nextjs";
@@ -30,26 +28,37 @@ const VAPI_API_KEY = process.env.NEXT_PUBLIC_VAPI_API_KEY;
 const TIMER_INTERVAL_MS = 1000;
 const SECONDS_PER_MINUTE = 60;
 
-function extractVapiErrorMessage(error: unknown): string {
-  if (!error) return "";
-  if (typeof error === "string") return error;
-  if (typeof error === "object") {
-    const err = error as Record<string, any>;
-    const candidates = [
-      err.error?.message?.message,
-      err.error?.error?.message,
-      err.error?.message,
-      err.message?.message,
-      err.message,
-      err.error,
-    ];
-    for (const c of candidates) {
-      if (typeof c === "string" && c.trim()) {
-        return c.trim();
-      }
-    }
+type VapiMessage =
+  | { type: "status-update"; status: string; endedReason?: string }
+  | {
+      type: "transcript";
+      role: string;
+      transcriptType: string;
+      transcript: string;
+    };
+
+function callEndMessage(reason: string) {
+  if (reason.includes("assistant-did-not-receive-customer-audio")) {
+    return "Vapi didn't receive microphone audio. Check the selected input, microphone permissions and connection, then try again.";
   }
-  return "";
+  if (reason.includes("exceeded-max-duration")) {
+    return "The voice session reached its time limit.";
+  }
+  return null;
+}
+
+function extractVapiErrorMessage(error: unknown, depth = 0): string {
+  if (typeof error === "string") return error.trim();
+  if (!error || typeof error !== "object" || depth >= 3) return "";
+
+  // SDK errors can wrap the underlying provider message several levels deep.
+  const nested = "error" in error ? error.error : undefined;
+  const message = "message" in error ? error.message : undefined;
+  return (
+    (typeof nested === "object" && extractVapiErrorMessage(nested, depth + 1)) ||
+    extractVapiErrorMessage(message, depth + 1) ||
+    (typeof nested === "string" ? nested.trim() : "")
+  );
 }
 
 let vapi: InstanceType<typeof Vapi>;
@@ -91,13 +100,12 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
   const isStoppingRef = useRef(false);
 
   // Keep refs in sync with latest values for use in callbacks
-  const maxDurationSeconds = limits?.maxDurationPerSession
-    ? limits.maxDurationPerSession * 60
-    : 15 * 60;
-  const maxDurationRef = useLatestRef(maxDurationSeconds);
+  const [sessionLimit, setSessionLimit] = useState<number | null>(null);
+  const maxDurationSeconds =
+    sessionLimit ?? limits.maxDurationPerSession * SECONDS_PER_MINUTE;
+  const maxDurationRef = useRef(maxDurationSeconds);
   const messagesRef = useLatestRef(messages);
-  const bookIdRef = useLatestRef(book._id);
-  const durationRef = useLatestRef(duration);
+  const bookId = book._id;
   const currentMessageRef = useLatestRef(currentMessage);
   const currentUserMessageRef = useLatestRef(currentUserMessage);
   const voice = book.persona || DEFAULT_VOICE;
@@ -129,11 +137,11 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
 
   const persistTranscriptMessage = useCallback(
     (message: Messages) => {
-      appendTranscriptMessage(bookIdRef.current, message).catch((error) => {
+      appendTranscriptMessage(bookId, message).catch((error) => {
         console.error("Failed to persist transcript message:", error);
       });
     },
-    [bookIdRef],
+    [bookId],
   );
 
   const flushPendingTranscript = useCallback(() => {
@@ -176,8 +184,14 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
 
   // Set up Vapi event listeners
   useEffect(() => {
+    const elapsedSeconds = () =>
+      startTimeRef.current === null
+        ? 0
+        : Math.floor((Date.now() - startTimeRef.current) / TIMER_INTERVAL_MS);
+
     const handlers = {
       "call-start": () => {
+        if (startTimeRef.current !== null) return;
         isStoppingRef.current = false;
         setStatus("starting"); // AI speaks first, wait for it
         setCurrentMessage("");
@@ -188,25 +202,18 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
         setDuration(0);
         timerRef.current = setInterval(() => {
           if (startTimeRef.current) {
-            const newDuration = Math.floor(
-              (Date.now() - startTimeRef.current) / TIMER_INTERVAL_MS,
-            );
+            const newDuration = elapsedSeconds();
             setDuration(newDuration);
 
             // Check duration limit
             if (newDuration >= maxDurationRef.current) {
-              getVapi().stop();
+              isStoppingRef.current = true;
               if (timerRef.current) {
                 clearInterval(timerRef.current);
                 timerRef.current = null;
               }
-              setIsBillingError(true);
-
-              setLimitError(
-                `Session time limit (${Math.floor(
-                  maxDurationRef.current / SECONDS_PER_MINUTE,
-                )} minutes) reached. Upgrade your plan for longer sessions.`,
-              );
+              setLimitError(callEndMessage("exceeded-max-duration"));
+              getVapi().stop().catch(console.error);
             }
           }
         }, TIMER_INTERVAL_MS);
@@ -215,7 +222,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
       "call-end": () => {
         flushPendingTranscript();
 
-        // Don't reset isStoppingRef here - delayed events may still fire
+        isStoppingRef.current = true;
         setStatus("idle");
         setCurrentMessage("");
         setCurrentUserMessage("");
@@ -228,7 +235,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
 
         // End session tracking
         if (sessionIdRef.current) {
-          endVoiceSession(sessionIdRef.current, durationRef.current).catch(
+          endVoiceSession(sessionIdRef.current, elapsedSeconds()).catch(
             (err) => console.error("Failed to end voice session:", err),
           );
           sessionIdRef.current = null;
@@ -249,12 +256,12 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
         }
       },
 
-      message: (message: {
-        type: string;
-        role: string;
-        transcriptType: string;
-        transcript: string;
-      }) => {
+      message: (message: VapiMessage) => {
+        if (message.type === "status-update" && message.status === "ended") {
+          const detail = callEndMessage(message.endedReason ?? "");
+          if (detail && !isStoppingRef.current) setLimitError(detail);
+          return;
+        }
         if (message.type !== "transcript") return;
 
         // User finished speaking → AI is thinking
@@ -296,11 +303,11 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
         }
       },
 
-      error: (error: any) => {
+      error: (error: unknown) => {
         console.error("Vapi error:", error);
         flushPendingTranscript();
 
-        // Don't reset isStoppingRef here - delayed events may still fire
+        isStoppingRef.current = true;
         setStatus("idle");
         setCurrentMessage("");
         setCurrentUserMessage("");
@@ -313,7 +320,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
 
         // End session tracking on error
         if (sessionIdRef.current) {
-          endVoiceSession(sessionIdRef.current, durationRef.current).catch(
+          endVoiceSession(sessionIdRef.current, elapsedSeconds()).catch(
             (err) =>
               console.error("Failed to end voice session on error:", err),
           );
@@ -324,7 +331,10 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
         const rawMessage = extractVapiErrorMessage(error);
         const lower = rawMessage.toLowerCase();
 
-        if (
+        const detail = callEndMessage(lower);
+        if (detail) {
+          setLimitError(detail);
+        } else if (
           lower.includes("wallet") ||
           lower.includes("credit") ||
           lower.includes("balance") ||
@@ -375,31 +385,19 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
 
     return () => {
       const sessionId = sessionIdRef.current;
-      const finalDuration = startTimeRef.current
-        ? Math.floor((Date.now() - startTimeRef.current) / TIMER_INTERVAL_MS)
-        : 0;
+      const finalDuration = elapsedSeconds();
       // Persist any pending partial messages before cleanup
       const pendingUser = currentUserMessageRef.current.trim();
       const pendingAssistant = currentMessageRef.current.trim();
       if (pendingUser) {
-        appendTranscriptMessage(bookIdRef.current, {
-          role: "user",
-          content: pendingUser,
-        }).catch((err) =>
-          console.error("Failed to persist user message on unmount:", err),
-        );
+        persistTranscriptMessage({ role: "user", content: pendingUser });
       }
       if (pendingAssistant) {
-        appendTranscriptMessage(bookIdRef.current, {
-          role: "assistant",
-          content: pendingAssistant,
-        }).catch((err) =>
-          console.error("Failed to persist assistant message on unmount:", err),
-        );
+        persistTranscriptMessage({ role: "assistant", content: pendingAssistant });
       }
       // End active session on unmount
       if (sessionId) {
-        getVapi().stop();
+        getVapi().stop().catch(console.error);
         endVoiceSession(sessionId, finalDuration).catch((err) =>
           console.error("Failed to end voice session on unmount:", err),
         );
@@ -413,10 +411,8 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
     };
   }, [
     appendMessageIfNew,
-    bookIdRef,
     currentMessageRef,
     currentUserMessageRef,
-    durationRef,
     flushPendingTranscript,
     maxDurationRef,
     messagesRef,
@@ -451,12 +447,19 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
         console.warn("Voice session started without session tracking ID");
       }
 
-      // Note: Server-returned maxDurationMinutes is informational only
-      // The actual limit is enforced by useLatestRef(limits.maxSessionMinutes * 60)
+      // Use the same plan limit for Vapi, the local timer, and the display.
+      if (!result.maxDurationMinutes || result.maxDurationMinutes <= 0) {
+        throw new Error("Could not verify the voice session time limit.");
+      }
+      const limitSeconds = result.maxDurationMinutes * SECONDS_PER_MINUTE;
+      maxDurationRef.current = limitSeconds;
+      setSessionLimit(limitSeconds);
+      isStoppingRef.current = false;
 
       const firstMessage = `Hey, good to meet you. Quick question before we dive in - have you actually read ${book.title} yet, or are we starting fresh?`;
 
-      await getVapi().start(ASSISTANT_ID, {
+      const call = await getVapi().start(ASSISTANT_ID, {
+        maxDurationSeconds: limitSeconds,
         firstMessage,
         variableValues: {
           title: book.title,
@@ -473,6 +476,10 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
           useSpeakerBoost: VOICE_SETTINGS.useSpeakerBoost,
         },
       });
+      // Startup failures normally emit an error first, which closes the session.
+      if (!call && sessionIdRef.current === result.sessionId) {
+        throw new Error("Voice connection failed. Please try again.");
+      }
     } catch (err) {
       console.error("Failed to start call:", err);
       if (sessionIdRef.current) {
@@ -516,7 +523,7 @@ export function useVapi(book: IBook, initialMessages: Messages[] = []) {
   const stop = useCallback(() => {
     isStoppingRef.current = true;
     flushPendingTranscript();
-    getVapi().stop();
+    getVapi().stop().catch(console.error);
   }, [flushPendingTranscript]);
 
   const clearError = useCallback(() => {

@@ -1,14 +1,17 @@
-import { MAX_FILE_SIZE } from "@/lib/constants";
+import { blobToken, bookUploadPrefix } from "@/lib/book-uploads.server";
+import {
+  ACCEPTED_IMAGE_TYPES,
+  ACCEPTED_PDF_TYPES,
+  MAX_FILE_SIZE,
+  MAX_IMAGE_SIZE,
+} from "@/lib/constants";
 import { auth } from "@clerk/nextjs/server";
-import { handleUpload, HandleUploadBody } from "@vercel/blob/client";
+import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 import { NextResponse } from "next/server";
 
 export async function POST(request: Request): Promise<NextResponse> {
   try {
     const body = (await request.json()) as HandleUploadBody;
-    const blobToken =
-      process.env.BLOB_READ_WRITE_TOKEN ??
-      process.env.bookecho_READ_WRITE_TOKEN;
 
     if (!blobToken) {
       throw new Error(
@@ -20,32 +23,24 @@ export async function POST(request: Request): Promise<NextResponse> {
       token: blobToken,
       body,
       request,
-      onBeforeGenerateToken: async () => {
-        const { userId } = await auth(); // get current User id to authenticate
-
-        // block anonymous uploads
+      onBeforeGenerateToken: async (pathname) => {
+        const { userId } = await auth();
         if (!userId) {
           throw new Error("Unauthorized: User not authenticated");
         }
+        const prefix = bookUploadPrefix(userId);
+        const isPdf = pathname === `${prefix}book.pdf`;
+        const isCover = ["png", "jpg", "webp"].some(
+          (ext) => pathname === `${prefix}cover.${ext}`,
+        );
+        if (!isPdf && !isCover) {
+          throw new Error("Unauthorized upload path");
+        }
         return {
-          allowedContentTypes: [
-            "application/pdf",
-            "image/jpeg",
-            "image/png",
-            "image/webp",
-          ],
+          allowedContentTypes: isPdf ? ACCEPTED_PDF_TYPES : ACCEPTED_IMAGE_TYPES,
           addRandomSuffix: true,
-          maximumSizeInBytes: MAX_FILE_SIZE,
-          tokenPayload: JSON.stringify({ userId }),
+          maximumSizeInBytes: isPdf ? MAX_FILE_SIZE : MAX_IMAGE_SIZE,
         };
-      },
-      onUploadCompleted: async ({ blob, tokenPayload }) => {
-        console.log("File Uploaded to blob: ", blob.url);
-
-        const payload = tokenPayload ? JSON.parse(tokenPayload) : null;
-        const userId = payload?.userId;
-
-        // TODO: PostHog
       },
     });
     return NextResponse.json(jsonResponse);

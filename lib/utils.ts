@@ -1,4 +1,5 @@
-import { TextSegment } from "@/types";
+import type { TextSegment } from "@/types";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 import { DEFAULT_VOICE, voiceOptions } from "./constants";
@@ -118,48 +119,41 @@ export const formatDuration = (seconds: number): string => {
   return `${mins}:${secs.toString().padStart(2, "0")}`;
 };
 
-export async function parsePDFFile(file: File) {
+async function renderCover(pdf: PDFDocumentProxy): Promise<Blob> {
+  const firstPage = await pdf.getPage(1);
+  const page = firstPage.getViewport({ scale: 1 });
+  // Bound the canvas size even for oversized PDF pages.
+  const scale = Math.min(2, 1500 / Math.max(page.width, page.height));
+  const viewport = firstPage.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  await firstPage.render({ canvas, viewport }).promise;
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error("Could not generate the book cover"));
+    }, "image/png");
+  });
+}
+
+export async function parsePDFFile(file: File, coverImage?: File) {
   if (typeof window === "undefined") {
     throw new Error("parsePDFFile can only be called in a browser environment");
   }
+  let loadingTask: PDFDocumentLoadingTask | undefined;
   try {
     const pdfjsLib = await import("pdfjs-dist");
+    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+      "pdfjs-dist/build/pdf.worker.min.mjs",
+      import.meta.url,
+    ).toString();
 
-    if (typeof window !== "undefined") {
-      pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-        "pdfjs-dist/build/pdf.worker.min.mjs",
-        import.meta.url,
-      ).toString();
-    }
-
-    // Read file as array buffer
-    const arrayBuffer = await file.arrayBuffer();
-
-    // Load PDF document
-    const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+    loadingTask = pdfjsLib.getDocument({ data: await file.arrayBuffer() });
     const pdfDocument = await loadingTask.promise;
 
-    // Render first page as cover image
-    const firstPage = await pdfDocument.getPage(1);
-    const viewport = firstPage.getViewport({ scale: 2 });
-
-    const canvas = document.createElement("canvas");
-    canvas.width = viewport.width;
-    canvas.height = viewport.height;
-    const context = canvas.getContext("2d");
-
-    if (!context) {
-      throw new Error("Could not get canvas context");
-    }
-
-    await firstPage.render({
-      canvas,
-      canvasContext: context,
-      viewport: viewport,
-    }).promise;
-
-    // Convert canvas to data URL
-    const coverDataURL = canvas.toDataURL("image/png");
+    const cover = coverImage ?? (await renderCover(pdfDocument));
 
     // Extract text from all pages
     let fullText = "";
@@ -169,25 +163,18 @@ export async function parsePDFFile(file: File) {
       const textContent = await page.getTextContent();
       const pageText = textContent.items
         .filter((item) => "str" in item)
-        .map((item) => (item as { str: string }).str)
+        .map((item) => item.str)
         .join(" ");
       fullText += pageText + "\n";
     }
 
-    // Split text into segments for search
-    const segments = splitIntoSegments(fullText);
-
-    // Clean up PDF document resources
-    await pdfDocument.destroy();
-
-    return {
-      content: segments,
-      cover: coverDataURL,
-    };
+    return { content: splitIntoSegments(fullText), cover };
   } catch (error) {
     console.error("Error parsing PDF:", error);
     throw new Error(
       `Failed to parse PDF file: ${error instanceof Error ? error.message : String(error)}`,
     );
+  } finally {
+    await loadingTask?.destroy();
   }
 }

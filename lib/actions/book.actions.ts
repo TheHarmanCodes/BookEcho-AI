@@ -15,6 +15,8 @@ import { revalidatePath } from "next/cache";
 import { getUserPlan } from "@/lib/subscription.server";
 import { PLAN_LIMITS } from "@/lib/subscription-constants";
 import { auth } from "@clerk/nextjs/server";
+import { del } from "@vercel/blob";
+import { blobToken, bookUploadPrefix } from "@/lib/book-uploads.server";
 
 export const getAllBooks = async (search?: string) => {
   try {
@@ -84,6 +86,7 @@ export const checkBookExists = async (title: string) => {
 
     return {
       exists: false,
+      uploadPrefix: bookUploadPrefix(userId),
     };
   } catch (err) {
     console.log("Error checking book exists: ", err);
@@ -93,6 +96,30 @@ export const checkBookExists = async (title: string) => {
     };
   }
 };
+
+// Delete only unattached files from this user's failed upload.
+export async function discardBookUploads(paths: string[]) {
+  const { userId } = await auth();
+  if (!userId || !blobToken) return;
+  if (!Array.isArray(paths) || !paths.length || paths.length > 2) {
+    return;
+  }
+  const prefix = bookUploadPrefix(userId);
+  const isOwnedUpload = (path: string) =>
+    typeof path === "string" &&
+    path.startsWith(prefix) &&
+    /^(book|cover)-[a-zA-Z0-9_-]+\.(pdf|png|jpg|webp)$/.test(
+      path.slice(prefix.length),
+    );
+  if (!paths.every(isOwnedUpload)) return;
+
+  await connectToDatabase();
+  const saved = await Book.exists({
+    clerkId: userId,
+    $or: [{ fileBlobKey: { $in: paths } }, { coverBlobKey: { $in: paths } }],
+  });
+  if (!saved) await del(paths, { token: blobToken });
+}
 
 export const createBook = async (data: CreateBook) => {
   try {
